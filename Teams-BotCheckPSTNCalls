@@ -1,0 +1,1056 @@
+param(
+    [Parameter(Mandatory=$true)]
+    [String]$PhoneNumber,
+    [string]$ObjectIdLocinput,
+    [string]$ApplicantUNP
+)
+$ScriptName = "TeamsBotCheckPSTNCalls"
+# Created by GongZhi
+
+
+# CONFIGURATION
+$BotClientCredential  = Get-AutomationPSCredential -Name 'BotcallPSTNPOC'
+$TenantId             = "097464b8-069c-453e-9254-c17ec707310d"
+$ClientId             = $BotClientCredential.UserName
+$ClientSecret         = $BotClientCredential.GetNetworkCredential().Password
+
+
+# Bot / application
+$BotDisplayName       = "BotcallPSTNProd"
+
+
+# Callback URL your bot receives notifications on
+$CallbackUrl          = "https://botcallback-d8emf9gmekarhgae.westeurope-01.azurewebsites.net/api/HttpTrigger1" #prod
+
+# SharePoint IDs
+#https://danfoss.sharepoint.com/sites/UCC
+$Siteid = 'e8a72096-d610-4b3b-b13f-5b9c7efc746a'
+$Inputlistid = '5b6dbf9f-b44f-40e3-8526-29c9609895b3'
+$RAInputlistid = '851e5d05-023f-4844-9fe7-04097f458b48'
+$outputlistid = 'e1d515e0-1f83-4edf-bcae-84f7cad43408'
+$driveId = "b!liCn6BDWO0uxP1ucfvx0alqNMXcpT1BJqHzddQPg1dQRXA1HsCU8QKixmQXHzhZM"
+
+# Azure Storage account for call recordings
+$Blobconnection=Get-AutomationPSCredential -Name 'BotcallPSTNProd-Blob'
+$connStr = $Blobconnection.GetNetworkCredential().Password
+$accountName = ($connStr -split ";") | Where-Object { $_ -match "^AccountName=" } | ForEach-Object { $_ -replace "^AccountName=", "" }
+$accountKey  = ($connStr -split ";") | Where-Object { $_ -match "^AccountKey=" }  | ForEach-Object { $_ -replace "^AccountKey=", "" }
+
+# Tuning
+$MaxRecordSeconds    = 15
+$PollTimeoutSec      = 60
+$MinRecordingBytes   = 100KB
+
+# Configuration for AI API
+$ENDPOINT = "https://uccaitool.cognitiveservices.azure.com/"
+$SUBSCRIPTION_KEY = (Get-AutomationPSCredential -Name 'BotcallPSTNProd-AI').GetNetworkCredential().Password
+
+
+$EndpointNEU = "https://uccai-neu-resource.cognitiveservices.azure.com"
+$ApiKeyNEU = (Get-AutomationPSCredential -Name 'BotcallPSTNProd-AI-NEU').GetNetworkCredential().Password
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+# ─────────────────────────────────────────────
+$runId = ((Get-Date).ToUniversalTime()).ToString("yyyyMMdd-HHmmss")
+
+$Rechecklist=@()
+$ItemIds = @()
+
+
+function Get-SafeField {
+    param(
+        $Fields,
+        [Parameter(Mandatory)]
+        [string]$Name
+    )
+    if ($null -eq $Fields) { return $null }
+    if ($Fields -is [hashtable]) {
+        if ($Fields.ContainsKey($Name)) { return $Fields[$Name] }
+        return $null
+    }
+    if ($Fields.PSObject.Properties.Match($Name).Count -gt 0) {
+        return $Fields.$Name
+    }
+    return $null
+}
+
+function Write-LogBuffer {
+    param(
+        [Parameter(Mandatory=$false)]
+        [string[]]$Buffer,
+
+        [Parameter(Mandatory=$true)]
+        [string]$ScriptName
+    )
+
+    if (-not $Buffer -or $Buffer.Count -eq 0) {
+        return
+    }
+
+    $OverallStatus = "INFO"
+    if ($Buffer -match '^\[ERROR\]') {
+        $OverallStatus = "ERROR"
+    }
+    elseif ($Buffer -match '^\[WARNING\]') {
+        $OverallStatus = "WARNING"
+    }
+
+    $null = WriteLogV2 -StatusCode $OverallStatus -Message ($Buffer -join "`n") -ScriptName $ScriptName
+}
+
+#Importing the magic module
+try
+{
+	Import-Module -Name "UCCModule"
+}
+catch
+{
+	WriteLogV2 -StatusCode "ERROR" -Message "$($_.Exception)" -ScriptName $ScriptName
+	SendMailMessage -To "gongzhi@danfoss.com","ucc-script-errors@danfoss.com" -From "ucc-script-errors@danfoss.com" -Subject "Couldn't load UCCModule - $($ScriptName)"
+	Exit
+}
+
+# Set up Graph Connection Sharepoint
+Connect-MgGraph -Identity -NoWelcome
+WriteLogV2 -StatusCode "INFO" -Message "Connected to Microsoft Graph." -ScriptName $ScriptName
+
+
+# --- Get input list items ---
+$ResourceAccount=Get-MgSiteListItem -SiteId $SiteId -ListId $RAInputlistid -ExpandProperty "fields" | Where-Object {
+        $val = $_.Fields.AdditionalProperties['ObjectIdLoc']
+        $val -in $ObjectIdLocinput
+}
+
+$CallObjectID=$ResourceAccount.Fields.AdditionalProperties.Title
+
+$AllItems = Get-MgSiteListItem -SiteId $SiteId -ListId $inputlistid -ExpandProperty "fields"
+$ListItems = $AllItems | Where-Object {
+        $val = $_.Fields.AdditionalProperties['Phone']
+        $val -in $PhoneNumber
+}
+if ($ListItems) {
+    $numbers = $ListItems.Fields.AdditionalProperties
+}
+else {
+    $numbers = [PSCustomObject]@{
+        Title = "UNKNOW Number"
+        Phone = $PhoneNumber
+        }
+    
+}
+WriteLogV2 -StatusCode "INFO" -Message "Found $($numbers) to process." -ScriptName $ScriptName
+
+
+
+
+function ConvertTo-HtmlEncoded {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return "" }
+    [System.Net.WebUtility]::HtmlEncode($Text)
+}
+
+function Send-CallAlertEmail {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNull()]
+        [hashtable]$Results,
+
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$RunId
+    )
+
+    if ($Results.Count -eq 0) {
+        WriteLogV2 -StatusCode "INFO" -Message "No results to send" -ScriptName $ScriptName
+        return
+    }
+
+    $RowsHtml = foreach ($r in $Results.Values) {
+        $ClassDisplay = ConvertTo-HtmlEncoded $r.CallClassification
+        $StatusColor  = if ($r.Status -eq "SUCCESS") { "#2e7d32" } else { "#c62828" }
+        $ClassColor   = if ($r.CallClassification -eq "Yes") { "#2e7d32" } else { "#c62828" }
+        $PhoneDisplay = ConvertTo-HtmlEncoded ([string]$r.Phone)
+
+        $PhoneLink = if ($r.ItemId) {
+        $ItemUrl = "https://danfoss.sharepoint.com/sites/UCC/Lists/BotCallResults/DispForm.aspx?ID=$($r.ItemId)"
+        "<a href=`"$(ConvertTo-HtmlEncoded $ItemUrl)`" target=`"_blank`" style=`"color:#0078d4;text-decoration:underline;`">$PhoneDisplay</a>"
+        } else {
+        $PhoneDisplay
+        }
+        
+        $RecordingLink = if ($r.Recording) {
+            "<a href=`"$(ConvertTo-HtmlEncoded $r.Recording)`" target=`"_blank`" style=`"color:#0078d4;text-decoration:underline;`">Open Recording</a>"
+        } else {
+            "N/A"
+        }
+
+        @"
+        <tr>
+            <td style="padding:6px 10px;border:1px solid #ddd;">$PhoneLink</td>
+            <td style="padding:6px 10px;border:1px solid #ddd;">$(ConvertTo-HtmlEncoded $r.Name)</td>
+            <td style="padding:6px 10px;border:1px solid #ddd;">$(ConvertTo-HtmlEncoded $r.StartTime)</td>
+            <td style="padding:6px 10px;border:1px solid #ddd;">$(ConvertTo-HtmlEncoded $r.EndTime)</td>
+            <td style="padding:6px 10px;border:1px solid #ddd;color:$StatusColor;font-weight:bold;">$(ConvertTo-HtmlEncoded $r.Status)</td>
+            <td style="padding:6px 10px;border:1px solid #ddd;">$(ConvertTo-HtmlEncoded $r.Outcome)</td>
+            <td style="padding:6px 10px;border:1px solid #ddd;color:$ClassColor;font-weight:bold;">$ClassDisplay</td>
+            <td style="padding:6px 10px;border:1px solid #ddd;">$(ConvertTo-HtmlEncoded $r.Message)</td>
+            <td style="padding:6px 10px;border:1px solid #ddd;">$RecordingLink</td>
+        </tr>
+"@
+    }
+
+    $HtmlBody = @"
+<html>
+<body style="font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#222;">
+    <p>The following PSTN test calls from run <b>$(ConvertTo-HtmlEncoded $RunId)</b> were flagged
+    (Status not "SUCCESS", or Call Classification not "Yes"):</p>
+    <table style="border-collapse:collapse;width:100%;max-width:1200px;">
+        <thead>
+            <tr style="background:#f2f2f2;">
+                <th style="padding:6px 10px;border:1px solid #ddd;text-align:left;">Phone</th>
+                <th style="padding:6px 10px;border:1px solid #ddd;text-align:left;">Name</th>
+                <th style="padding:6px 10px;border:1px solid #ddd;text-align:left;">StartTime</th>
+                <th style="padding:6px 10px;border:1px solid #ddd;text-align:left;">EndTime</th>
+                <th style="padding:6px 10px;border:1px solid #ddd;text-align:left;">Status</th>
+                <th style="padding:6px 10px;border:1px solid #ddd;text-align:left;">Outcome</th>
+                <th style="padding:6px 10px;border:1px solid #ddd;text-align:left;">Call Classification</th>
+                <th style="padding:6px 10px;border:1px solid #ddd;text-align:left;">Message</th>
+                <th style="padding:6px 10px;border:1px solid #ddd;text-align:left;">Recording</th>
+            </tr>
+        </thead>
+        <tbody>
+            $($RowsHtml -join "`n")
+        </tbody>
+    </table>
+    <p>You can view the results here: <a href="https://danfoss.sharepoint.com/sites/UCC/Lists/BotCallResults/AllItems.aspx">Bot Call Results SharePoint List</a></p>
+
+    <p style="margin-top:20px;color:#666;font-size:11px;">
+        Generated: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')) UTC
+    </p>
+</body>
+</html>
+"@
+
+    try {
+        SendMailMessage -Subject "Bot Call Check Alert - $($region) - $($Results.Count)/$($numbers.Count) flagged - $RunId" -to "gongzhi@danfoss.com","xiansiwei@danfoss.com" -From 'BotCallResults@danfoss.com' -Body $HtmlBody 
+        WriteLogV2 -StatusCode "INFO" -Message "Alert email sent successfully." -ScriptName $ScriptName
+    }
+    catch {
+        WriteLogV2 -StatusCode "ERROR" -Message "Failed to send alert email: $($_.Exception.Message)" -ScriptName $ScriptName
+        throw
+    }
+}
+
+function Get-AzureSpeechTranscription {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$AudioPath,
+
+        [Parameter(Mandatory)]
+        [ref]$LogBuffer
+    )
+
+    $MaxAttempts = 3
+    $RetryDelaySeconds = 5
+    $LastError = $null
+
+    if (-not (Test-Path -LiteralPath $AudioPath -PathType Leaf)) {
+        throw "Audio file not found: $AudioPath"
+    }
+
+    $Uri = "$EndpointNEU/speechtotext/transcriptions:transcribe?api-version=2025-10-15"
+
+    $Headers = @{
+        "Ocp-Apim-Subscription-Key" = $ApiKeyNEU
+    }
+
+    $Definition = @{
+        enhancedMode = @{
+            enabled = $true
+            task    = "transcribe"
+            model   = "mai-transcribe-1.5"
+        }
+    } | ConvertTo-Json -Depth 5 -Compress
+
+    for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
+            try {
+                $LogBuffer.Value += "[INFO] Transcription attempt $Attempt of $MaxAttempts started."
+
+                # Recreate the multipart form for every attempt
+                $Form = @{
+                    audio      = Get-Item -LiteralPath $AudioPath
+                    definition = $Definition
+                }
+
+                $Response = Invoke-RestMethod `
+                    -Method Post `
+                    -Uri $Uri `
+                    -Headers $Headers `
+                    -Form $Form `
+                    -ConnectionTimeoutSeconds 10 `
+                    -OperationTimeoutSeconds 10 `
+                    -ErrorAction Stop
+
+                $RecognizedText = $null
+
+                if (
+                    $null -ne $Response.combinedPhrases -and
+                    $Response.combinedPhrases.Count -gt 0
+                ) {
+                    $RecognizedText = @(
+                        $Response.combinedPhrases |
+                            ForEach-Object { $_.text } |
+                            Where-Object {
+                                -not [string]::IsNullOrWhiteSpace($_)
+                            }
+                    ) -join " "
+                }
+
+                if (
+                    [string]::IsNullOrWhiteSpace($RecognizedText) -and
+                    $null -ne $Response.phrases
+                ) {
+                    $RecognizedText = @(
+                        $Response.phrases |
+                            ForEach-Object {
+                                if (-not [string]::IsNullOrWhiteSpace($_.text)) {
+                                    $_.text
+                                }
+                                elseif (-not [string]::IsNullOrWhiteSpace($_.display)) {
+                                    $_.display
+                                }
+                            } |
+                            Where-Object {
+                                -not [string]::IsNullOrWhiteSpace($_)
+                            }
+                    ) -join " "
+                }
+
+                if ([string]::IsNullOrWhiteSpace($RecognizedText)) {
+                    throw "Speech API returned no recognized transcription text."
+                }
+
+                $LogBuffer.Value += "[INFO] Transcription succeeded on attempt $Attempt."
+
+                return $Response
+            }
+            catch {
+                $LastError = $_
+
+                $LogBuffer.Value += "[ERROR] Transcription attempt $Attempt of $MaxAttempts failed: $($_.Exception.Message)"
+
+                if ($Attempt -lt $MaxAttempts) {
+                    $LogBuffer.Value += "[WARNING] Retrying transcription in $RetryDelaySeconds seconds."
+
+                    Start-Sleep -Seconds $RetryDelaySeconds
+                }
+            }
+    }
+
+    $FinalError = "Transcription failed after $MaxAttempts attempts. Last error: $($LastError.Exception.Message)"
+
+    $LogBuffer.Value += "[ERROR] $FinalError"
+
+    throw $FinalError
+}
+
+
+function Convert-TextToEnglish {
+    param (
+        [string]$text,
+        [string]$targetLanguage = "en",
+
+        [Parameter(Mandatory)]
+        [ref]$LogBuffer
+    )
+    $API_VERSION = "2025-10-01-preview"
+    $url = "$ENDPOINT/translator/text/translate?api-version=$API_VERSION&to=$targetLanguage"
+    $headers = @{
+        "Ocp-Apim-Subscription-Key" = $SUBSCRIPTION_KEY
+        "Content-Type"              = "application/json; charset=utf-8"
+    }
+
+    # clean text: remove control characters that break JSON
+    $cleanText = $text -replace '[\x00-\x08\x0B\x0C\x0E-\x1F]', ''  # strip non-printable control chars
+    $cleanText = $cleanText -replace '\r\n', ' '                       # CRLF -> space
+    $cleanText = $cleanText -replace '[\r\n]', ' '                     # remaining newlines -> space
+    $cleanText = $cleanText -replace '\t', ' '                         # tabs -> space
+    $cleanText = $cleanText.Trim()
+
+    $bodyObject = @{
+        inputs = @(
+            @{
+                text    = $cleanText
+                targets = @(
+                    @{ language = $targetLanguage }
+                )
+            }
+        )
+    }
+
+    $body = $bodyObject | ConvertTo-Json -Depth 10 -Compress
+
+    # Encode as UTF-8 bytes explicitly to avoid encoding mismatches
+    $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+
+    try {
+        $response = Invoke-RestMethod -Method Post -Uri $url -Headers $headers -Body $bodyBytes -ConnectionTimeoutSeconds 10 -OperationTimeoutSeconds 10
+        return $response.value[0].translations.text
+    }
+    catch {
+        $LogBuffer.Value += "[ERROR] Translation failed: $_"
+    }
+}
+
+function Get-CallClassification {
+    param (
+        [Parameter(Mandatory=$true)]
+        [string]$TranscriptText,
+
+        [Parameter(Mandatory=$false)]
+        [string]$DeploymentName = "gpt-5.4-mini",
+
+        [Parameter(Mandatory)]
+        [ref]$LogBuffer
+    )
+
+    $AzureBaseUrl = "https://uccaitool.cognitiveservices.azure.com/"
+    $ApiKey = $SUBSCRIPTION_KEY
+    $ApiVersion = "2024-10-21"
+    $Endpoint = "$AzureBaseUrl/openai/deployments/$DeploymentName/chat/completions?api-version=$ApiVersion"
+
+    $SystemPrompt = @"
+You are a call connectivity analyzer.
+
+Return 'Yes' if the transcript appears to be a business, IVR, voicemail, service announcement, product/service description, or any non-carrier message.
+
+Return 'No' ONLY when the transcript clearly states a telecom carrier/network failure, such as:
+- Number not in service
+- Call cannot be completed as dialed
+- All circuits are busy
+- Connection failed
+- Error codes like Error 404 or Message 1-Alpha
+- Network congestion or line error recordings
+
+Important:
+Do NOT return 'No' just because the transcript mentions words like network, voice services, audio, processed, analyzed, active, or performing.
+Those are business/service keywords and should be classified as 'Yes' unless there is a clear carrier failure message.
+
+Return ONLY the word 'Yes' or 'No'.
+"@
+
+    $Body = @{
+        messages = @(
+            @{ role = "system"; content = $SystemPrompt },
+            @{ role = "user"; content = "Analyze this transcript: $TranscriptText" }
+        )
+        temperature = 0
+    } | ConvertTo-Json
+
+    try {
+        $Response = Invoke-RestMethod -Method Post -Uri $Endpoint -Headers @{
+            "api-key" = $ApiKey
+            "Content-Type" = "application/json"
+        } -Body $Body -ConnectionTimeoutSeconds 10 -OperationTimeoutSeconds 10
+
+        # Clean the result to ensure it is just the word
+        return $Response.choices[0].message.content.Trim().Replace(".", "")
+    }
+    catch {
+        if ($_.Exception.Response) {
+            $RawError = $_.Exception.Response.Content.ReadAsStringAsync().Result
+            $LogBuffer.Value += "[ERROR] Azure API Error: $RawError"
+        } else {
+            $LogBuffer.Value += "[ERROR] Connection Error: $($_.Exception.Message)"
+        }
+         return "Error with UNKNOWN outcome"
+    }
+}
+
+function Get-GraphToken {
+    param(
+        # Optional
+        [Parameter(Mandatory=$false)]
+        [ref]$LogBuffer
+    )
+
+    $OwnBuffer = @()
+    try {
+        $tokenParams = @{
+            Uri    = "https://login.microsoftonline.com/$TenantId/oauth2/v2.0/token"
+            Method = "POST"
+            Body   = @{
+                grant_type    = "client_credentials"
+                client_id     = $ClientId
+                client_secret = $ClientSecret
+                scope         = "https://graph.microsoft.com/.default"
+            }
+        }
+        $response = Invoke-RestMethod @tokenParams
+
+        # Store the expiration time (Current time + expires_in seconds)
+        # We subtract 30 seconds as a "buffer" for network latency
+        $script:TokenExpiry = (Get-Date).AddSeconds($response.expires_in)
+        $script:CachedToken = $response.access_token
+        $OwnBuffer += "[INFO] New token acquired. Expires at: $script:TokenExpiry"
+    }
+    finally {
+        if ($LogBuffer) {
+            $LogBuffer.Value += $OwnBuffer
+        }
+        else {
+            Write-LogBuffer -Buffer $OwnBuffer -ScriptName $ScriptName
+        }
+    }
+}
+
+function Get-CurrentGraphHeaders {
+    # Centralizes the "refresh if expiring within 10 minutes" check so both
+    # the first pass and the recheck pass always use a valid token.
+    param(
+        [Parameter(Mandatory=$false)]
+        [ref]$LogBuffer
+    )
+
+    $OwnBuffer = @()
+    $BufferTime = (Get-Date).AddMinutes(10)
+
+    if ($null -eq $script:CachedToken -or $BufferTime -ge $script:TokenExpiry) {
+        $OwnBuffer += "[INFO] Token expiring soon (or missing). Renewing..."
+        if ($LogBuffer) {
+            $null = Get-GraphToken -LogBuffer $LogBuffer
+        }
+        else {
+            $null = Get-GraphToken
+        }
+    }
+
+    if ($LogBuffer) {
+        $LogBuffer.Value += $OwnBuffer
+    }
+    else {
+        Write-LogBuffer -Buffer $OwnBuffer -ScriptName $ScriptName
+    }
+
+    return @{
+        Authorization  = "Bearer $($script:CachedToken)"
+        "Content-Type" = "application/json"
+    }
+}
+
+
+function Invoke-PSTNCallAttempt {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$DestinationNumber,
+
+        [Parameter(Mandatory)]
+        [string]$BotInstanceObjectId,
+
+        [Parameter(Mandatory)]
+        [hashtable]$Headers,
+
+        [Parameter(Mandatory)]
+        [ref]$LogBuffer
+    )
+
+    $starttime = (Get-Date).ToUniversalTime()
+    $endtime   = $null
+    $CallId    = $null
+    $callState = "Unknown"
+    $detail    = ""
+    $status    = "FAIL"
+    $outcome   = "UNKNOWN"
+
+    try {
+        $LogBuffer.Value += "[INFO] [$DestinationNumber]Placing outbound PSTN call From $BotInstanceObjectId"
+        $LogBuffer.Value += "[INFO] [$DestinationNumber]Placing outbound PSTN call to $DestinationNumber"
+
+        $callBody = @{
+            "@odata.type"       = "#microsoft.graph.call"
+            callbackUri         = $CallbackUrl
+            source              = @{
+                "@odata.type"   = "#microsoft.graph.participantInfo"
+                identity        = @{
+                    applicationInstance = @{
+                        "@odata.type" = "#microsoft.graph.identity"
+                        id            = $BotInstanceObjectId
+                        displayName   = $BotDisplayName
+                    }
+                }
+            }
+            targets             = @(
+                @{
+                    "@odata.type" = "#microsoft.graph.invitationParticipantInfo"
+                    identity      = @{
+                        phone = @{
+                            "@odata.type" = "#microsoft.graph.identity"
+                            id            = $DestinationNumber
+                        }
+                    }
+                }
+            )
+            requestedModalities = @("audio")
+            mediaConfig         = @{ "@odata.type" = "#microsoft.graph.serviceHostedMediaConfig" }
+            tenantId            = $TenantId
+        } | ConvertTo-Json -Depth 10
+
+        $callResponse = Invoke-RestMethod `
+            -Uri     "https://graph.microsoft.com/v1.0/communications/calls" `
+            -Method  POST `
+            -Headers $Headers `
+            -Body    $callBody
+
+        $CallId = $callResponse.id
+        $LogBuffer.Value += "[INFO] [$DestinationNumber]Call created. ID = $CallId"
+
+        # ── Poll until established ───────────────────────────────
+        $deadline  = ((Get-Date).ToUniversalTime()).AddSeconds($PollTimeoutSec)
+        $callState = ""
+
+        while ($callState -ne "established") {
+            if (((Get-Date).ToUniversalTime()) -gt $deadline) {
+                $outcome = "NOANSWER_TIMEOUT"
+                throw "Timed out waiting for call to establish."
+            }
+            Start-Sleep -Milliseconds 200
+
+            $callInfo = Invoke-RestMethod `
+                -Uri     "https://graph.microsoft.com/v1.0/communications/calls/$CallId" `
+                -Method  GET `
+                -Headers $Headers
+
+            $callState = $callInfo.state
+            if ($callState -in @("terminated", "terminating")) {
+                throw "Call ended before recordResponse could start."
+            }
+        }
+
+        # ── Start recordResponse ─────────────────────────────────
+        $recordingError    = $null
+        $recordOperationId = $null
+
+        try {
+            $recordBody = @{
+                clientContext                  = [System.Guid]::NewGuid().ToString()
+                maxRecordDurationInSeconds     = $MaxRecordSeconds
+                initialSilenceTimeoutInSeconds = 15
+                maxSilenceTimeoutInSeconds     = 5
+                playBeep                       = $false
+                bargeInAllowed                 = $true
+                stopTones                      = @()
+            } | ConvertTo-Json -Depth 6
+
+            $recordResponse = Invoke-RestMethod `
+                -Uri     "https://graph.microsoft.com/v1.0/communications/calls/$CallId/recordResponse" `
+                -Method  POST `
+                -Headers $Headers `
+                -Body    $recordBody
+
+            $recordOperationId = $recordResponse.id
+
+            $LogBuffer.Value += "[INFO] [$DestinationNumber]recordResponse started. OperationId: $recordOperationId"
+            $LogBuffer.Value += "[INFO] [$DestinationNumber]recordResponse raw: $($recordResponse | ConvertTo-Json -Depth 10 -Compress)"
+        }
+        catch {
+            $outcome = "RECORDING_FAILED"
+            $recordingError = $_.Exception.Message
+            $LogBuffer.Value += "[WARNING] [$DestinationNumber]Failed to start recording: $recordingError"
+        }
+
+        if ($recordOperationId) {
+            $initialRecordStatus = $recordResponse.status
+
+            $LogBuffer.Value += "[INFO] [$DestinationNumber]recordResponse accepted. OperationId: $recordOperationId, InitialStatus: $initialRecordStatus. Waiting for callback notification."
+
+            if ($initialRecordStatus -eq "completed") {
+                $LogBuffer.Value += "[INFO] [$DestinationNumber]recordResponse completed synchronously: $($recordResponse | ConvertTo-Json -Depth 10 -Compress)"
+            }
+            elseif ($initialRecordStatus -eq "failed") {
+                $outcome = "RECORDING_FAILED"
+                $LogBuffer.Value += "[WARNING] [$DestinationNumber]recordResponse failed immediately: $($recordResponse | ConvertTo-Json -Depth 10 -Compress)"
+            }
+            else {
+                # Completion, recordingLocation and recordingAccessToken arrive at CallbackUrl.
+                $LogBuffer.Value += "[INFO] [$DestinationNumber]recordResponse is asynchronous. Completion will be handled by callbackUri."
+            }
+        }
+
+        # ── Wait for recording + call to end naturally ──────────
+        $waitSec = $MaxRecordSeconds + 5
+        $LogBuffer.Value += "[INFO] [$DestinationNumber]Waiting $waitSec seconds for recordResponse completion callback…"
+        Start-Sleep -Seconds $waitSec
+
+        $endtime = (Get-Date).ToUniversalTime()
+        $status  = "SUCCESS"
+
+        if ($outcome -eq "RECORDING_FAILED") {
+            $detail = "Call established but failed to start recording: $recordingError"
+        }
+        else {
+            $outcome = "SUCCESS_ANSWERED"
+            $detail  = $callState
+        }
+
+        $LogBuffer.Value += "[INFO] [$DestinationNumber]Done. Recording will be saved by the Azure Function callback handler."
+    }
+    catch {
+        $detail  = "Error: $($_.Exception.Message)"
+        $endtime = (Get-Date).ToUniversalTime()
+        $status  = "FAIL"
+        $LogBuffer.Value += "[WARNING] [$DestinationNumber]$detail"
+    }
+    finally {
+        # ── Hang up the call if it's still active ────────────────
+        if ($CallId) {
+            try {
+                $callInfo = Invoke-RestMethod `
+                    -Uri     "https://graph.microsoft.com/v1.0/communications/calls/$CallId" `
+                    -Method  GET `
+                    -Headers $Headers
+
+                if ($callInfo.state -notin @("terminated", "terminating")) {
+                    $LogBuffer.Value += "[INFO] [$DestinationNumber]Dropping call $CallId (state: $($callInfo.state))…"
+
+                    $null = Invoke-RestMethod `
+                        -Uri     "https://graph.microsoft.com/v1.0/communications/calls/$CallId" `
+                        -Method  DELETE `
+                        -Headers $Headers
+
+                    $LogBuffer.Value += "[INFO] [$DestinationNumber]Call $CallId dropped successfully."
+                }
+                else {
+                    $LogBuffer.Value += "[INFO] [$DestinationNumber]Call $CallId already terminated (state: $($callInfo.state)). No action needed."
+                }
+            }
+            catch {
+                $LogBuffer.Value += "[WARNING] [$DestinationNumber]Failed to drop call $CallId`: $($_.Exception.Message)"
+            }
+        }
+        else {
+            $LogBuffer.Value += "[INFO] [$DestinationNumber]No CallId found — call was never created, nothing to drop."
+        }
+
+        $LogBuffer.Value += "[INFO] [$DestinationNumber] Call finished. Status: $status, Outcome: $outcome, Detail: $detail"
+    }
+
+    return [PSCustomObject]@{
+        CallId    = $CallId
+        CallState = $callState
+        StartTime = $starttime
+        EndTime   = $endtime
+        Status    = $status
+        Outcome   = $outcome
+        Detail    = $detail
+    }
+}
+
+
+function Invoke-PSTNRecordingProcessing {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$DestinationNumber,
+
+        [Parameter(Mandatory)]
+        [string]$CallId,
+
+        [Parameter(Mandatory)]
+        [string]$ItemId,
+
+        [Parameter(Mandatory)]
+        [ref]$LogBuffer
+    )
+
+    $promptText  = ""
+    $transResult = ""
+    $classification = ""
+
+    try {
+        # --- Locate the .mp4 blob for this call ---
+        $searchPrefix = "recording_" + $CallId
+        $dateHeader   = [DateTime]::UtcNow.ToString("R")
+        $stringToSign = "GET`n`n`n`n`n`n`n`n`n`n`n`n" +
+                        "x-ms-date:$dateHeader`nx-ms-version:2020-10-02`n" +
+                        "/$accountName/recordings`ncomp:list`nprefix:$searchPrefix`nrestype:container"
+
+        $hmac = [System.Security.Cryptography.HMACSHA256]::new([Convert]::FromBase64String($accountKey))
+        $sig  = [Convert]::ToBase64String($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($stringToSign)))
+        $hmac.Dispose()
+
+        $raw = Invoke-WebRequest `
+            -Uri     "https://$accountName.blob.core.windows.net/recordings?restype=container&comp=list&prefix=$searchPrefix" `
+            -Method  GET `
+            -Headers @{
+                Authorization  = "SharedKey ${accountName}:${sig}"
+                "x-ms-date"    = $dateHeader
+                "x-ms-version" = "2020-10-02"
+            }
+
+        $xml  = [xml]($raw.Content -replace "^\xEF\xBB\xBF", "" -replace "^\uFEFF", "")
+        $blob = $xml.EnumerationResults.Blobs.Blob | Where-Object { $_.Name -like "*.mp4" } | Select-Object -First 1
+
+        if (-not $blob) {
+            $LogBuffer.Value += "[WARNING] [$DestinationNumber]No .mp4 blob found for call $CallId — skipping."
+            return [PSCustomObject]@{
+                Success        = $false
+                PromptText     = ""
+                TranslatedText = ""
+                Classification = ""
+                SkippedReason  = "NoBlobFound"
+            }
+        }
+
+        $blobName = $blob.Name
+        $fileName = Split-Path $blobName -Leaf
+        $tmpFile  = Join-Path $env:TEMP $fileName
+
+        # --- Download blob ---
+        $dateHeader   = [DateTime]::UtcNow.ToString("R")
+        $stringToSign = "GET`n`n`n`n`n`n`n`n`n`n`n`n" +
+                        "x-ms-date:$dateHeader`nx-ms-version:2020-10-02`n" +
+                        "/$accountName/recordings/$blobName"
+
+        $hmac = [System.Security.Cryptography.HMACSHA256]::new([Convert]::FromBase64String($accountKey))
+        $sig  = [Convert]::ToBase64String($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($stringToSign)))
+        $hmac.Dispose()
+
+        $null = Invoke-RestMethod `
+            -Uri     "https://$accountName.blob.core.windows.net/recordings/$blobName" `
+            -Method  GET `
+            -Headers @{
+                Authorization  = "SharedKey ${accountName}:${sig}"
+                "x-ms-date"    = $dateHeader
+                "x-ms-version" = "2020-10-02"
+            } `
+            -OutFile $tmpFile
+
+        $LogBuffer.Value += "[INFO] [$DestinationNumber]Downloaded: $fileName"
+
+        # --- Upload to SharePoint ---
+        $fileBytes    = [System.IO.File]::ReadAllBytes($tmpFile)
+        $uploadResult = Invoke-MgGraphRequest `
+            -Method  PUT `
+            -Uri     "https://graph.microsoft.com/v1.0/drives/$driveId/root:/$($fileName):/content" `
+            -Headers @{ "Content-Type" = "video/mp4" } `
+            -Body    $fileBytes
+
+        $mp4Url = $uploadResult.webUrl
+        $LogBuffer.Value += "[INFO] [$DestinationNumber]Uploaded to SPO: $mp4Url"
+
+        $null = Update-MgSiteListItem `
+            -SiteId     $SiteId `
+            -ListId     $outputlistid `
+            -ListItemId $ItemId `
+            -Fields     @{ Rec = $mp4Url }
+
+        $LogBuffer.Value += "[INFO] [$DestinationNumber]List item $ItemId updated with recording URL."
+
+        # --- Check recording size ---
+        $recordingSizeBytes = $null
+        if ($uploadResult.size) {
+            $recordingSizeBytes = [int64]$uploadResult.size
+        }
+        elseif (Test-Path -LiteralPath $tmpFile) {
+            $recordingSizeBytes = (Get-Item -LiteralPath $tmpFile).Length
+        }
+
+        $LogBuffer.Value += "[INFO] [$DestinationNumber]Recording size: $recordingSizeBytes bytes"
+
+        if ($recordingSizeBytes -lt $MinRecordingBytes) {
+            $tooShortMessage = "Too short recording, cannot detect. Recording size: $recordingSizeBytes bytes."
+
+            $null = Update-MgSiteListItem `
+                -SiteId     $SiteId `
+                -ListId     $outputlistid `
+                -ListItemId $ItemId `
+                -Fields     @{ Message = $tooShortMessage }
+
+            $LogBuffer.Value += "[WARNING] [$DestinationNumber]$tooShortMessage"
+
+            Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue
+
+            return [PSCustomObject]@{
+                Success        = $false
+                PromptText     = ""
+                TranslatedText = ""
+                Classification = ""
+                SkippedReason  = "RecordingTooShort"
+            }
+        }
+
+        # --- Transcribe, translate, classify ---
+        $transcriptResult = Get-AzureSpeechTranscription -AudioPath $tmpFile -LogBuffer $LogBuffer
+        $fullText = $transcriptResult.combinedPhrases[0].text
+        if (-not $fullText) {
+            $fullText = ($transcriptResult.phrases | ForEach-Object { $_.text }) -join " "
+        }
+        $promptText = $fullText
+        #Write-Warning "[$DestinationNumber] Transcription result: $promptText"
+        $LogBuffer.Value += "[INFO] [$DestinationNumber]Transcription result: $promptText"
+
+        if ($promptText -ne "") {
+            $transResult = Convert-TextToEnglish -Text $promptText -LogBuffer $LogBuffer
+        }
+        #Write-Warning "[$DestinationNumber] Translation result: $transResult"
+        $LogBuffer.Value += "[INFO] [$DestinationNumber]Translation result: $transResult"
+
+        $classification = Get-CallClassification -TranscriptText $transResult -LogBuffer $LogBuffer
+        #Write-Warning "[$DestinationNumber] Call classification result: $classification"
+        $LogBuffer.Value += "[INFO] [$DestinationNumber]Call classification result: $classification"
+
+        $null = Update-MgSiteListItem `
+            -SiteId     $SiteId `
+            -ListId     $outputlistid `
+            -ListItemId $ItemId `
+            -Fields     @{
+                PromptTranscript = $promptText
+                TranstoEN        = $transResult
+                CallClassify     = $classification
+            }
+
+        $LogBuffer.Value += "[INFO] [$DestinationNumber]List item $ItemId updated with transcript and translation."
+
+        Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue
+
+        return [PSCustomObject]@{
+            Success        = $true
+            PromptText     = $promptText
+            TranslatedText = $transResult
+            Classification = $classification
+            SkippedReason  = ""
+        }
+    }
+    catch {
+        $detail = "Error: $($_.Exception.Message)"
+        $LogBuffer.Value += "[WARNING] [$DestinationNumber]$detail"
+
+        return [PSCustomObject]@{
+            Success        = $false
+            PromptText     = $promptText
+            TranslatedText = $transResult
+            Classification = $classification
+            SkippedReason  = "Exception"
+        }
+    }
+}
+
+
+Get-GraphToken
+
+# ── First pass: place PSTN calls ────────────────────────────────────────
+foreach ($number in $numbers) {
+
+    $DestinationNumber   = $number.Phone
+    $BotInstanceObjectId = $CallObjectID
+    $name                = $number.Title
+    $itemId              = $null
+    $LogBuffer           = @()
+
+    try {
+        $Headers = Get-CurrentGraphHeaders -LogBuffer ([ref]$LogBuffer)
+    }
+    catch {
+        $LogBuffer += "[ERROR] [$DestinationNumber]Failed to acquire token: $($_.Exception.Message)"
+        Write-LogBuffer -Buffer $LogBuffer -ScriptName $ScriptName
+        continue
+    }
+
+    $attempt = Invoke-PSTNCallAttempt -DestinationNumber $DestinationNumber -BotInstanceObjectId $BotInstanceObjectId -Headers $Headers -LogBuffer ([ref]$LogBuffer)
+
+    # --- Create SharePoint list item with call data ---
+    try {
+        $fieldData = @{
+            Title     = $runId + " " + $DestinationNumber
+            RunId     = $runId
+            Status    = $attempt.Status
+            LastState = $attempt.CallState
+            StartTime = $attempt.StartTime.ToString("s")
+            EndTime   = $attempt.EndTime.ToString("s")
+            DurationS = [math]::Round(($attempt.EndTime - $attempt.StartTime).TotalSeconds, 1)
+            Message   = $attempt.Detail
+            Phone     = $DestinationNumber
+            CallId    = $attempt.CallId
+            Outcome   = $attempt.Outcome
+            Name      = $name
+        }
+        $newItem = New-MgSiteListItem `
+            -SiteId  $SiteId `
+            -ListId  $outputlistid `
+            -Fields   $fieldData
+
+        $LogBuffer += "[INFO] [$DestinationNumber]Done. Created list item ID: $($newItem.Id)"
+        $itemId = $newItem.Id
+        $itemIds+=$itemId
+    }
+    catch {
+        $LogBuffer += "[ERROR] [$DestinationNumber]Error: $($_.Exception.Message)"
+    }
+
+    # --- If call succeeded, process the recording ---
+    $promptText = ""
+    if ($attempt.Status -eq "SUCCESS" -and $itemId) {
+        Start-Sleep -Seconds 5
+        $LogBuffer += "[INFO] [$DestinationNumber]Downloading recordings…"
+
+        $processing = Invoke-PSTNRecordingProcessing -DestinationNumber $DestinationNumber -CallId $attempt.CallId -ItemId $itemId -LogBuffer ([ref]$LogBuffer)
+        $promptText = $processing.PromptText
+
+        if (-not $processing.Success) {
+            $Rechecklist += [PSCustomObject]@{
+                Number    = $number
+                NewListID = $itemId
+            }
+        }
+    }
+    elseif ($itemId) {
+        $Rechecklist += [PSCustomObject]@{
+            Number    = $number
+            NewListID = $itemId
+        }
+        $LogBuffer += "[INFO] [$DestinationNumber]Call failed or recording not available. Skipping transcription and translation."
+    }
+
+    Write-LogBuffer -Buffer $LogBuffer -ScriptName $ScriptName
+}
+
+$PhoneDisplay = ConvertTo-HtmlEncoded $PhoneNumber
+
+$ResultLinks = @(
+    foreach ($resultItemId in $ItemIds) {
+        $ItemUrl = "https://danfoss.sharepoint.com/sites/UCC/Lists/BotCallResults/DispForm.aspx?ID=$resultItemId"
+        $SafeUrl = ConvertTo-HtmlEncoded $ItemUrl
+
+        "<li><a href=`"$SafeUrl`">$PhoneDisplay - result </a></li>"
+    }
+)
+
+$ResultsHtml = if ($ResultLinks.Count -gt 0) {
+    "<ul>$($ResultLinks -join "`n")</ul>"
+}
+else {
+    "<p>No result items were created. Check the runbook logs.</p>"
+}
+
+$HtmlBody = @"
+<html>
+<body>
+    <p>Manual bot call testing for $PhoneDisplay finished.</p>
+    $ResultsHtml
+    <p>Generated: $([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss')) UTC</p>
+</body>
+</html>
+"@
+
+SendMailMessage `
+    -Subject "Manual Bot Calls Test Report - $RunId" `
+    -To $ApplicantUNP `
+    -From 'BotCallResults@danfoss.com' `
+    -Body $HtmlBody
+
+WriteLogV2 -StatusCode "INFO" -Message "Done for $($ObjectIdLocinput)" -ScriptName $ScriptName
